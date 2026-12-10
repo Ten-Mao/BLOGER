@@ -6,7 +6,6 @@ from datetime import datetime
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from torch.optim import AdamW
 from torch.utils.data import DataLoader
 from transformers import T5Config
@@ -29,7 +28,16 @@ def setup_seed(seed):
     torch.backends.cudnn.benchmark = False
 
 
-def parse_args():
+def _parse_bool(value):
+    value = value.strip().lower()
+    if value in ("true", "1"):
+        return True
+    if value in ("false", "0"):
+        return False
+    raise argparse.ArgumentTypeError("expected true/false or 1/0")
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Generative Recommendation Training")
 
     # General
@@ -65,7 +73,10 @@ def parse_args():
     parser.add_argument("--beam_size", type=int, default=20)
     parser.add_argument("--k_values", type=list, default=[5, 10, 20])
     parser.add_argument("--gamma", type=float, default=1.0)
-    parser.add_argument("--pcgrad", type=bool, default=True)
+    parser.add_argument(
+        "--pcgrad", type=_parse_bool, default=True,
+        help="Enable gradient surgery (true/false, default: true).",
+    )
     parser.add_argument("--freq_out", type=int, default=1)
 
     # Dataset parameters
@@ -73,7 +84,7 @@ def parse_args():
     parser.add_argument("--dataset", type=str, default="Beauty")
     parser.add_argument("--max_his_len", type=int, default=20)
 
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def create_dataloader(args):
@@ -268,6 +279,23 @@ def prepare_inputs(his, tgt, model_id):
     )
 
 
+def _combine_tokenizer_gradients(grad_id, grad_rec, gamma):
+    """Apply Eq. 17 over one named tokenizer parameter tensor."""
+    dtype = (
+        torch.float32
+        if grad_id.dtype in (torch.float16, torch.bfloat16)
+        else grad_id.dtype
+    )
+    g = grad_id.to(dtype)
+    r = grad_rec.to(dtype)
+    dot_product = (r * g).sum()
+    norm_sq = g.square().sum()
+    if (dot_product < 0) & (norm_sq > 0):
+        grad_rec_proj = r - (dot_product / norm_sq) * g
+        return (gamma * g + grad_rec_proj).to(grad_id.dtype)
+    return gamma * grad_id + grad_rec
+
+
 def train_epoch(
     epoch,
     model_id,
@@ -396,15 +424,9 @@ def train_epoch(
                     params_with_grad, grads_id, grads_rec
                 ):
                     if grad_rec is not None:
-                        grad_rec_proj = grad_rec
-                        dot_product = torch.sum(grad_id * grad_rec)
-                        if dot_product < 0:
-                            # x = x - <x,y>/<y,y> y
-                            negtive_term = torch.sum(
-                                grad_rec * F.normalize(grad_id, p=2, dim=-1)
-                            ) * F.normalize(grad_id, p=2, dim=-1)
-                            grad_rec_proj -= negtive_term
-                        param.grad = gamma * grad_id + grad_rec_proj
+                        param.grad = _combine_tokenizer_gradients(
+                            grad_id, grad_rec, gamma
+                        )
                     else:
                         param.grad = gamma * grad_id
 
